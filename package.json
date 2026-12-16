@@ -1,13 +1,19 @@
 {
   "name": "nightshift",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "One checkpointed SonarQube cleanup per night",
+  "private": true,
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node --env-file=.env nightshift.js",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "commonjs"
+  "type": "module",
+  "dependencies": {
+    "@future-agi/omega-core": "^1.4.2",
+    "@future-agi/omega-memory": "^1.4.2",
+    "@future-agi/omega-sdk": "^1.4.2"
+  }
 }
