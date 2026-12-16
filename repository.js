@@ -8,6 +8,8 @@ export function requireSafe(ok, message) {
 
 export function repository({ target, tree, run, script }, state) {
   const git = (...args) => run(target, 'git', ...args);
+  // Older in-progress checkpoints always targeted main.
+  const baseBranch = () => state.baseBranch ?? 'main';
   const work = (...args) => run(tree, 'git', ...args);
   const gh = (...args) => run(target, 'gh', ...args);
   const request = async (path, ...args) => JSON.parse(await gh('api', `repos/${state.repo}/${path}`, ...args));
@@ -40,7 +42,7 @@ export function repository({ target, tree, run, script }, state) {
 
   async function checkedPR(pr) {
     requireSafe(pr.head.sha === state.sha && pr.head.ref === state.branch &&
-      pr.head.repo.full_name === state.repo && pr.base.ref === 'main', 'PR no longer matches tested commit');
+      pr.head.repo.full_name === state.repo && pr.base.ref === baseBranch(), 'PR no longer matches tested commit');
     return pr;
   }
 
@@ -50,7 +52,10 @@ export function repository({ target, tree, run, script }, state) {
       const repo = origin.match(/^(?:https:\/\/github.com\/|git@github.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/)?.[1];
       requireSafe(repo && (await git('remote', 'get-url', '--push', 'origin')).trim() === origin,
         'Expected a single GitHub origin');
-      await git('fetch', 'origin', 'main');
+      const ref = `refs/heads/${baseBranch()}`;
+      const head = await git('ls-remote', '--symref', 'origin', 'HEAD');
+      requireSafe(head.startsWith(`ref: ${ref}\tHEAD\n`), 'Sonar and Git default branches differ');
+      await git('fetch', 'origin', ref);
       return { repo, base: (await git('rev-parse', 'FETCH_HEAD')).trim() };
     },
     async prepare() {
@@ -98,7 +103,7 @@ export function repository({ target, tree, run, script }, state) {
       const head = `${state.repo.split('/')[0]}:${state.branch}`;
       const existing = await request(`pulls?state=all&head=${encodeURIComponent(head)}`);
       const pr = await checkedPR(existing[0] ?? await request('pulls', '-f', `head=${state.branch}`,
-        '-f', 'base=main', '-F', 'draft=true', '-f', `title=Clean up ${state.issue.key}`,
+        '-f', `base=${baseBranch()}`, '-F', 'draft=true', '-f', `title=Clean up ${state.issue.key}`,
         '-f', `body=${description()} in ${state.issue.file}:${state.issue.line}. Awaiting SonarQube.`));
       requireSafe(pr.state === 'open' && pr.draft, 'Expected draft PR');
       return { number: pr.number, url: pr.html_url };

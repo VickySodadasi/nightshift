@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { night } from '../nightshift.js';
 import { qualifyParseInt } from '../parse-int.js';
-import { command, select, sonar } from '../crew.js';
+import { command, debugScan, select, sonar } from '../crew.js';
 
 const issue = { component: 'sample:app.js', line: 1, key: 'A-1', status: 'OPEN',
   rule: 'javascript:S125', type: 'CODE_SMELL', severity: 'MINOR' };
@@ -30,6 +30,36 @@ test('allow only the parseInt recommendation, never other number rewrites', () =
   assert.deepEqual(select([{ ...tsIssue, rule: 'typescript:S9999' }], 'sample'), []);
 });
 
+test('debug follows pages and explains decisions without exposing the token', async () => {
+  const token = 'test-secret-123';
+  const lines = [];
+  const pages = [
+    [{ ...parseIssue, component: 'sample:../helpers/commonmark.js' },
+      { ...parseIssue, message: 'Prefer `Number.isNaN` over `isNaN`.' }],
+    [{ ...parseIssue, component: 'sample:src/helpers/commonmark.js', status: 'CONFIRMED', line: 81,
+      textRange: { startLine: 81, startOffset: 32 } }, { ...issue, component: `sample:${token}.js`, status: 'CLOSED' }],
+  ];
+  const api = async (endpoint, params) => {
+    if (endpoint === 'project_branches/list') return { branches: [{ name: 'main' }, { name: 'master', isMain: true }] };
+    assert.equal(endpoint, 'issues/search');
+    assert.equal(params.branch, 'master');
+    assert.equal(params.statuses, 'OPEN,CONFIRMED');
+    assert.ok(params.rules.split(',').includes('javascript:S7773'));
+    return { paging: { pageIndex: Number(params.p), total: 4 }, issues: pages[params.p - 1] };
+  };
+  await debugScan({ api, project: 'sample' }, token, line => lines.push(line));
+  assert.ok(!lines.join('').includes(token));
+  const rows = lines.map(JSON.parse);
+  assert.deepEqual(rows.at(-1), { returned: 4, eligible: 1, rejected: 3 });
+  assert.match(rows[2].decision, /unsafe path/);
+  assert.match(rows[3].decision, /not the exact/);
+  assert.deepEqual(rows[4], { rule: 'javascript:S7773', status: 'CONFIRMED', file: 'src/helpers/commonmark.js',
+    line: 81, decision: 'eligible for source check' });
+  assert.match(rows[5].decision, /status/);
+  await assert.rejects(debugScan({ api: async () => { throw Error(token); } }, token),
+    error => !error.message.includes(token));
+});
+
 test('only qualify one unshadowed bare call at the reported position', () => {
   const location = { file: 'src/input.ts', line: 1 };
   for (const source of ['Number.parseInt(x)', 'obj.parseInt(x)', '// parseInt(x)', '"parseInt(x)"',
@@ -47,7 +77,8 @@ async function fixture(t, changes = {}) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const target = join(dir, 'repo');
   const git = (...args) => command(dir, 'git', ...args);
-  await git('init', '--bare', '-b', 'main', 'remote');
+  const branch = changes.branch ?? 'main';
+  await git('init', '--bare', '-b', branch, 'remote');
   await git('clone', 'remote', target);
   await git('-C', target, 'config', 'user.name', 'Test');
   await git('-C', target, 'config', 'user.email', 'test@example.invalid');
@@ -57,7 +88,7 @@ async function fixture(t, changes = {}) {
   } }));
   await git('-C', target, 'add', '.');
   await git('-C', target, 'commit', '-m', 'Baseline');
-  await git('-C', target, 'push', 'origin', 'main');
+  await git('-C', target, 'push', 'origin', branch);
   let clock = Date.UTC(2026, 0, 1);
   const root = join(dir, 'runs');
   const state = () => JSON.parse(readFileSync(join(root, '2026-01-01/state.json')));
@@ -69,7 +100,13 @@ async function fixture(t, changes = {}) {
     api: sonar('fixture', async (url, options) => {
       assert.equal(options.headers.Authorization, 'Bearer fixture');
       calls.push(url.pathname);
-      if (url.pathname === '/api/issues/search') return Response.json({ issues: changes.issues ?? [issue] });
+      if (url.pathname === '/api/project_branches/list') {
+        return Response.json({ branches: [{ name: changes.sonarBranch ?? branch, isMain: true }] });
+      }
+      if (url.pathname === '/api/issues/search') {
+        assert.equal(url.searchParams.get('branch'), changes.sonarBranch ?? branch);
+        return Response.json({ issues: changes.issues ?? [issue] });
+      }
       assert.equal(url.pathname, '/api/qualitygates/project_status');
       assert.equal(url.searchParams.get('pullRequest'), String(state().number));
       return Response.json({ projectStatus: { status: changes.gates?.[state().number] ?? changes.gate ?? 'OK' } });
@@ -95,10 +132,11 @@ async function fixture(t, changes = {}) {
       if (args[1].endsWith('/pulls')) {
         calls.push('create');
         assert.ok(args.includes('draft=true'));
+        assert.ok(args.includes(`base=${changes.branch ?? 'main'}`));
         const { sha, branch, repo } = state();
         const number = 7 + prs.size;
         pr = { number, html_url: `PR-${number}`, head: { sha, ref: branch, repo: { full_name: repo } },
-          base: { ref: 'main' }, state: 'open', draft: true };
+          base: { ref: changes.branch ?? 'main' }, state: 'open', draft: true };
         prs.set(branch, pr);
         if (changes.crash || number === changes.crashAt) throw new Error('lost create response');
       }
@@ -159,10 +197,25 @@ test('skips unsupported source, then independently rejects failing tests for eac
   assert.ok(!calls.includes('git push'));
 });
 
+test('recheck an empty scan on the same day and target master through PR verification', async t => {
+  const options = { branch: 'master', issues: [] };
+  const { start, calls } = await fixture(t, options);
+  assert.match(await start(), /Skipped/);
+  options.issues = [{ ...parseIssue, status: 'CONFIRMED' }];
+  assert.match(await start(), /Ready for human review/);
+  assert.equal(calls.filter(c => c === 'create').length, 1);
+});
+
+test('mismatched default branches stop before editing', async t => {
+  const { start, calls } = await fixture(t, { sonarBranch: 'master' });
+  await assert.rejects(start, /default branches differ/);
+  assert.ok(!calls.includes('tirion --prompt'));
+});
+
 test('no eligible issue stops before editing', async t => {
   const { start, calls } = await fixture(t, { issues: [] });
   assert.match(await start(), /Skipped/);
-  assert.deepEqual(calls, ['/api/issues/search']);
+  assert.deepEqual(calls, ['/api/project_branches/list', '/api/issues/search']);
 });
 
 for (const script of ['node --check missing.js', 'echo "Error: no test specified" && exit 1']) {

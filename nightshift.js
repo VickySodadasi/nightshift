@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { command, crew, sonar } from './crew.js';
+import { command, crew, debugScan, sonar } from './crew.js';
 import { repository, requireSafe } from './repository.js';
 
 function save(file, data) {
@@ -38,7 +38,8 @@ export async function night(options) {
     const previous = readdirSync(root).filter(name => /^\d{4}-\d\d-\d\d$/.test(name))
       .sort().reverse().map(name => join(root, name, 'state.json')).find(existsSync);
     let s = previous && JSON.parse(readFileSync(previous));
-    if (!s || (s.done && s.day !== day)) {
+    // An empty scan has no work to replay; allow a fresh query even on the same day.
+    if (!s || (s.done && (s.day !== day || (!s.issue && s.step === 'scout')))) {
       s = { day, identity, branch: `nightshift/${day}-${randomUUID()}`, step: 'scout' };
     }
     requireSafe(JSON.stringify(s.identity) === JSON.stringify(identity), 'Run configuration changed');
@@ -76,7 +77,7 @@ export async function night(options) {
       const { issue, branch, sha, tests, gate, url, number } = s;
       const finished = [...(s.finished ?? []), { issue, branch, sha, tests, gate, url, number, result }];
       const [current, ...pending] = s.pending;
-      s = { day: s.day, identity, finished, pending, issue: current, step: 'base',
+      s = { day: s.day, identity, baseBranch: s.baseBranch, finished, pending, issue: current, step: 'base',
         branch: `nightshift/${s.day}-${randomUUID()}` };
       checkpoint({});
       connect();
@@ -92,9 +93,9 @@ export async function night(options) {
         log('started');
         switch (s.step) {
           case 'scout': {
-            const [issue, ...pending] = await agents.scout();
+            const { baseBranch, candidates: [issue, ...pending] } = await agents.scout();
             if (!issue) complete('Skipped: no eligible open issue in the scanned results.');
-            else next('base', { issue, pending });
+            else next('base', { baseBranch, issue, pending });
             break;
           }
           case 'base': next('prepare', await repo.base()); break;
@@ -178,8 +179,13 @@ export async function night(options) {
 if (import.meta.main) {
   const { SONAR_TOKEN, SONAR_PROJECT_KEY: project, SONAR_ORGANIZATION: organization,
     TARGET_DIR, TEST_SCRIPT: script = 'test' } = process.env;
-  requireSafe(SONAR_TOKEN && project && organization && TARGET_DIR && /^[\w][\w:-]*$/.test(script),
-    'Check .env against .env.example');
-  console.log(await night({ root: resolve('runs'), target: resolve(TARGET_DIR), project, organization,
-    script, api: sonar(SONAR_TOKEN) }));
+  requireSafe(SONAR_TOKEN && project && organization, 'Check Sonar settings in .env');
+  const config = { project, organization, api: sonar(SONAR_TOKEN) };
+  if (process.argv.length === 3 && process.argv[2] === '--debug') {
+    await debugScan(config, SONAR_TOKEN);
+  } else {
+    requireSafe(process.argv.length === 2, 'Use npm start or npm start -- --debug');
+    requireSafe(TARGET_DIR && /^[\w][\w:-]*$/.test(script), 'Check .env against .env.example');
+    console.log(await night({ ...config, root: resolve('runs'), target: resolve(TARGET_DIR), script }));
+  }
 }
