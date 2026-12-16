@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { night } from '../nightshift.js';
+import { qualifyParseInt } from '../parse-int.js';
 import { command, select, sonar } from '../crew.js';
 
 const issue = { component: 'sample:app.js', line: 1, key: 'A-1', status: 'OPEN',
@@ -12,8 +13,33 @@ const issue = { component: 'sample:app.js', line: 1, key: 'A-1', status: 'OPEN',
 test('selection rejects unsafe, resolved and unrelated findings', () => {
   for (const patch of [{ status: 'FIXED' }, { type: 'BUG' }, { severity: 'CRITICAL' },
     { component: 'sample:../app.js' }, { component: 'other:app.js' }, { rule: 'javascript:S123' }]) {
-    assert.equal(select([{ ...issue, ...patch }], 'sample'), null);
+    assert.deepEqual(select([{ ...issue, ...patch }], 'sample'), []);
   }
+});
+
+const parseIssue = { ...issue, key: 'A-2', line: 2, rule: 'javascript:S7773',
+  message: 'Prefer `Number.parseInt` over `parseInt`.', textRange: { startLine: 2, startOffset: 10 } };
+
+test('allow only the parseInt recommendation, never other number rewrites', () => {
+  for (const message of ['Prefer `Number.isNaN` over `isNaN`.', 'Prefer Math.trunc over parseInt.',
+    'Prefer Number.parseFloat over parseFloat.', undefined]) {
+    assert.deepEqual(select([{ ...parseIssue, message }], 'sample'), []);
+  }
+  const tsIssue = { ...parseIssue, rule: 'typescript:S7773', message: 'Prefer Number.parseInt over parseInt' };
+  assert.equal(select([tsIssue], 'sample')[0].offset, 10);
+  assert.deepEqual(select([{ ...tsIssue, rule: 'typescript:S9999' }], 'sample'), []);
+});
+
+test('only qualify one unshadowed bare call at the reported position', () => {
+  const location = { file: 'src/input.ts', line: 1 };
+  for (const source of ['Number.parseInt(x)', 'obj.parseInt(x)', '// parseInt(x)', '"parseInt(x)"',
+    'parseInt(x) + parseInt(y)', 'function f(parseInt) { return parseInt(x); }',
+    'const Number = custom; parseInt(x);', 'isNaN(x)', 'Math.trunc(x)']) {
+    assert.equal(qualifyParseInt(source, location), null, source);
+  }
+  const input = 'parseInt(x) + parseInt(y, 16);\r\n';
+  assert.equal(qualifyParseInt(input, { ...location, offset: 14 }), 'parseInt(x) + Number.parseInt(y, 16);\r\n');
+  assert.equal(qualifyParseInt(input, { ...location, offset: 3 }), null);
 });
 
 async function fixture(t, changes = {}) {
@@ -25,7 +51,7 @@ async function fixture(t, changes = {}) {
   await git('clone', 'remote', target);
   await git('-C', target, 'config', 'user.name', 'Test');
   await git('-C', target, 'config', 'user.email', 'test@example.invalid');
-  writeFileSync(join(target, 'app.js'), '// old();\nrun();\n');
+  writeFileSync(join(target, 'app.js'), '// old();\nconst n = parseInt(text, 16);\n');
   writeFileSync(join(target, 'package.json'), JSON.stringify({ scripts: {
     test: changes.script ?? 'node --check app.js',
   } }));
@@ -36,7 +62,7 @@ async function fixture(t, changes = {}) {
   const root = join(dir, 'runs');
   const state = () => JSON.parse(readFileSync(join(root, '2026-01-01/state.json')));
   const calls = [];
-  let pr;
+  const prs = new Map();
   const opts = {
     project: 'sample', organization: 'org', target, script: 'test', root,
     now: () => clock, wait: async ms => { clock += ms; },
@@ -45,37 +71,44 @@ async function fixture(t, changes = {}) {
       calls.push(url.pathname);
       if (url.pathname === '/api/issues/search') return Response.json({ issues: changes.issues ?? [issue] });
       assert.equal(url.pathname, '/api/qualitygates/project_status');
-      assert.equal(url.searchParams.get('pullRequest'), '7');
-      return Response.json({ projectStatus: { status: changes.gate ?? 'OK' } });
+      assert.equal(url.searchParams.get('pullRequest'), String(state().number));
+      return Response.json({ projectStatus: { status: changes.gates?.[state().number] ?? changes.gate ?? 'OK' } });
     }),
     async run(cwd, bin, ...args) {
       calls.push(`${bin} ${args[0]}`);
       if (bin === 'git' && args[0] === 'remote') return 'git@github.com:org/repo.git';
       if (bin === 'tirion') {
         assert.equal(args[0], '--prompt');
-        assert.match(args[1], /app.js:1/);
+        assert.match(args[1], new RegExp(`app.js:${state().issue.line}`));
         if (changes.limited) { changes.limited = false; return 'usage limit'; }
-        writeFileSync(join(cwd, 'app.js'), changes.bad ? 'malformed' : 'run();\n');
+        const file = join(cwd, 'app.js');
+        const before = readFileSync(file, 'utf8');
+        assert.equal(before, '// old();\nconst n = parseInt(text, 16);\n');
+        const after = args[1].includes('Number.parseInt') ? before.replace('parseInt', 'Number.parseInt') : before.replace('// old();\n', '');
+        writeFileSync(file, changes.edit ? changes.edit(after) : after);
         return 'done';
       }
       if (bin !== 'gh') return command(cwd, bin, ...args);
       if (args[0] === 'pr') { calls.push(args[1]); return ''; }
+      let pr = prs.get(state().branch);
       if (args[1].includes('pulls?')) return JSON.stringify(pr ? [pr] : []);
       if (args[1].endsWith('/pulls')) {
         calls.push('create');
         assert.ok(args.includes('draft=true'));
         const { sha, branch, repo } = state();
-        pr = { number: 7, html_url: 'PR-7', head: { sha, ref: branch, repo: { full_name: repo } },
+        const number = 7 + prs.size;
+        pr = { number, html_url: `PR-${number}`, head: { sha, ref: branch, repo: { full_name: repo } },
           base: { ref: 'main' }, state: 'open', draft: true };
-        if (changes.crash) throw new Error('lost create response');
+        prs.set(branch, pr);
+        if (changes.crash || number === changes.crashAt) throw new Error('lost create response');
       }
-      if (args[1].endsWith('/pulls/7') || args[1].endsWith('/pulls')) return JSON.stringify(pr);
+      if (args[1].endsWith(`/pulls/${pr.number}`) || args[1].endsWith('/pulls')) return JSON.stringify(pr);
       assert.match(args[1], /check-runs/);
       return JSON.stringify({ check_runs: [{ app: { slug: 'sonarcloud' }, head_sha: changes.stale ? 'old' : pr.head.sha,
-        pull_requests: [{ number: 7 }], status: 'completed', conclusion: changes.gate === 'ERROR' ? 'failure' : 'success' }] });
+        pull_requests: [{ number: pr.number }], status: 'completed', conclusion: changes.gate === 'ERROR' ? 'failure' : 'success' }] });
     },
   };
-  return { start: () => night(opts), calls, state, root };
+  return { start: () => night(opts), calls, state, root, prs };
 }
 
 test('real worktree, tests and local push; recover a lost PR response without duplicating work', async t => {
@@ -93,6 +126,39 @@ test('real worktree, tests and local push; recover a lost PR response without du
   assert.ok(events.some(e => e.event.includes('retry in 60s')));
 });
 
+test('resume the second issue without repeating the first or carrying over its failed gate', async t => {
+  const { start, calls, state, prs } = await fixture(t, {
+    issues: [issue, issue, { ...parseIssue, message: 'Prefer Number.isNaN over isNaN.' }, parseIssue],
+    gates: { 7: 'ERROR', 8: 'OK' }, crashAt: 8,
+  });
+  await assert.rejects(start, /lost create response/);
+  assert.equal(state().finished[0].issue.key, issue.key);
+  assert.equal(state().issue.key, parseIssue.key);
+  assert.equal(state().gate, undefined);
+  assert.equal(state().step, 'open');
+  const text = await start();
+  assert.match(text, /PR closed.*PR-7.*Ready for human review.*Number\.parseInt/s);
+  assert.match(text, /PR-8/);
+  assert.equal(await start(), text);
+  assert.equal(prs.size, 2);
+  assert.notEqual(state().finished[0].sha, state().sha);
+  assert.deepEqual(calls.filter(c => ['close', 'ready', 'npm run', 'create', 'git push', 'tirion --prompt',
+    '/api/issues/search', '/api/qualitygates/project_status'].includes(c)), [
+    '/api/issues/search', 'tirion --prompt', 'npm run', 'git push', 'create', '/api/qualitygates/project_status', 'close',
+    'tirion --prompt', 'npm run', 'git push', 'create', '/api/qualitygates/project_status', 'ready',
+  ]);
+});
+
+test('skips unsupported source, then independently rejects failing tests for each fix', async t => {
+  const { start, calls } = await fixture(t, { script: 'node --check missing.js',
+    issues: [{ ...parseIssue, key: 'stale', textRange: { startLine: 2, startOffset: 1 } }, issue, parseIssue] });
+  const report = await start();
+  assert.match(report, /Skipped/);
+  assert.equal(report.match(/Not pushed/g).length, 2);
+  assert.equal(calls.filter(c => c === 'npm run').length, 2);
+  assert.ok(!calls.includes('git push'));
+});
+
 test('no eligible issue stops before editing', async t => {
   const { start, calls } = await fixture(t, { issues: [] });
   assert.match(await start(), /Skipped/);
@@ -108,7 +174,13 @@ for (const script of ['node --check missing.js', 'echo "Error: no test specified
 }
 
 test('reject unexpected edits before committing', async t => {
-  const { start, calls } = await fixture(t, { bad: true });
+  const { start, calls } = await fixture(t, { edit: () => 'malformed' });
+  await assert.rejects(start, /out-of-scope/);
+  assert.ok(!calls.includes('git commit'));
+});
+
+test('reject changing the radix alongside Number.parseInt', async t => {
+  const { start, calls } = await fixture(t, { issues: [parseIssue], edit: source => source.replace('16', '10') });
   await assert.rejects(start, /out-of-scope/);
   assert.ok(!calls.includes('git commit'));
 });

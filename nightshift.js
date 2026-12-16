@@ -12,12 +12,18 @@ function save(file, data) {
 }
 
 function report(s, result) {
-  const issue = s.issue;
-  return `# Nightshift ${s.day}\n\n${result}\n\n` +
+  const entries = [...(s.finished ?? []), { ...s, result }];
+  return `# Nightshift ${s.day}\n\n` + entries.map(summary).join('\n') +
+    `\nRemaining after current issue: ${s.pending?.length ?? 0}\n`;
+}
+
+function summary({ issue, result, sha, tests, gate, url }) {
+  const change = issue?.rule.endsWith(':S7773') ? 'used Number.parseInt for one call' : 'removed one commented-out statement';
+  return `${result}\n\n` +
     `Issue: ${issue ? `${issue.key} (${issue.rule}) ${issue.file}:${issue.line}` : 'none selected'}\n` +
-    `Change: ${s.sha ? `removed one commented-out statement in ${s.sha}` : 'no verified commit'}\n` +
-    `Tests: ${s.tests ?? 'not verified'} | Sonar gate: ${s.gate ?? 'not verified'}\n` +
-    `PR: ${s.url ?? 'none recorded'}\n`;
+    `Change: ${sha ? `${change} in ${sha}` : 'no verified commit'}\n` +
+    `Tests: ${tests ?? 'not verified'} | Sonar gate: ${gate ?? 'not verified'}\n` +
+    `PR: ${url ?? 'none recorded'}\n`;
 }
 
 export async function night(options) {
@@ -39,7 +45,7 @@ export async function night(options) {
     const dir = join(root, s.day);
     mkdirSync(dir, { recursive: true });
     const log = event => appendFileSync(join(dir, 'events.jsonl'), JSON.stringify({
-      time: new Date(now()).toISOString(), step: s.step, event,
+      time: new Date(now()).toISOString(), issue: s.issue?.key, step: s.step, event,
     }) + '\n');
     const checkpoint = patch => {
       Object.assign(s, patch);
@@ -51,13 +57,29 @@ export async function night(options) {
       return text;
     };
     if (s.done) return publish(s.done);
-    const config = { run: command, ...options, tree: join(dir, 'tree') };
-    const agents = crew(config);
-    const repo = repository(config, s);
+    let agents, repo;
+    const connect = () => {
+      const index = s.finished?.length ?? 0;
+      const tree = join(dir, index ? `tree-${index + 1}` : 'tree');
+      const config = { run: command, ...options, tree };
+      agents = crew(config);
+      repo = repository(config, s);
+    };
     const complete = result => {
       log(result);
-      checkpoint({ done: result });
-      return publish(result);
+      if (!s.pending?.length) {
+        checkpoint({ done: result });
+        return;
+      }
+      // Record the outcome and activate the next issue in one atomic replacement.
+      // Never carry a SHA, retry timer, test result or gate across issue boundaries.
+      const { issue, branch, sha, tests, gate, url, number } = s;
+      const finished = [...(s.finished ?? []), { issue, branch, sha, tests, gate, url, number, result }];
+      const [current, ...pending] = s.pending;
+      s = { day: s.day, identity, finished, pending, issue: current, step: 'base',
+        branch: `nightshift/${s.day}-${randomUUID()}` };
+      checkpoint({});
+      connect();
     };
     const next = (step, patch = {}) => {
       log('finished');
@@ -65,19 +87,20 @@ export async function night(options) {
     };
     checkpoint({});
     try {
-      while (true) {
+      connect();
+      while (!s.done) {
         log('started');
         switch (s.step) {
           case 'scout': {
-            const issue = await agents.scout();
-            if (!issue) return complete('Skipped: no eligible open issue in the scanned results.');
-            next('base', { issue });
+            const [issue, ...pending] = await agents.scout();
+            if (!issue) complete('Skipped: no eligible open issue in the scanned results.');
+            else next('base', { issue, pending });
             break;
           }
           case 'base': next('prepare', await repo.base()); break;
           case 'prepare':
-            if (!(await repo.prepare())) return complete('Skipped: source is not a supported single-line statement.');
-            next('fix');
+            if (await repo.prepare()) next('fix');
+            else complete('Skipped: source does not match a safe edit.');
             break;
           case 'fix': {
             if (s.retryAt > now()) await wait(s.retryAt - now());
@@ -92,7 +115,10 @@ export async function night(options) {
                 break;
               }
             }
-            if (!(await repo.changed())) return complete('Skipped: Tirion made no changes.');
+            if (!(await repo.changed())) {
+              complete('Skipped: Tirion made no changes.');
+              break;
+            }
             await repo.validate();
             next('commit');
             break;
@@ -102,7 +128,8 @@ export async function night(options) {
             try { await repo.test(); }
             catch (error) {
               checkpoint({ tests: 'failed or unavailable' });
-              return complete(`Not pushed: ${error.message}. Tests did not pass.`);
+              complete(`Not pushed: ${error.message}. Tests did not pass.`);
+              break;
             }
             next('push', { tests: 'passed' });
             break;
@@ -132,11 +159,13 @@ export async function night(options) {
           case 'finish': {
             const pass = s.tests === 'passed' && s.gate === 'OK';
             await repo.finish(pass);
-            return complete(pass ? 'Ready for human review. Not merged.' : 'Quality gate failed. PR closed.');
+            complete(pass ? 'Ready for human review. Not merged.' : 'Quality gate failed. PR closed.');
+            break;
           }
           default: throw new Error('Unknown checkpoint');
         }
       }
+      return publish(s.done);
     } catch (error) {
       const reason = String(error.message).replaceAll(process.env.SONAR_TOKEN || '\0', '[redacted]').slice(0, 200);
       log(`blocked: ${reason}`);

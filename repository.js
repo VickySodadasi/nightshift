@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { qualifyParseInt } from './parse-int.js';
 
 export function requireSafe(ok, message) {
   if (!ok) throw new Error(message);
@@ -15,9 +16,13 @@ export function repository({ target, tree, run, script }, state) {
     requireSafe((await work('branch', '--show-current')).trim() === state.branch, 'Unexpected branch');
   }
 
+  const description = () => state.issue.rule.endsWith(':S7773') ? 'Use Number.parseInt' : 'Remove commented-out code';
+
   async function expected() {
     const { file, line } = state.issue;
     const source = await git('show', `${state.base}:${file}`);
+    if (state.issue.rule.endsWith(':S7773')) return qualifyParseInt(source, state.issue);
+    requireSafe(state.issue.rule.endsWith(':S125'), 'Unsupported rule');
     const lines = source.split(/(?<=\n)/);
     if (!/^\s*\/\/\s*(?:const |let |var |return |[\w.]+\().*;\s*$/.test(lines[line - 1])) return null;
     lines.splice(line - 1, 1);
@@ -64,7 +69,7 @@ export function repository({ target, tree, run, script }, state) {
       await validate();
       const { file, key } = state.issue;
       if ((await work('rev-parse', 'HEAD')).trim() === state.base) {
-        await work('commit', '-m', `Remove commented-out code (${key})`, '--', file);
+        await work('commit', '-m', `${description()} (${key})`, '--', file);
       }
       const sha = (await work('rev-parse', 'HEAD')).trim();
       requireSafe((await work('show', '-s', '--format=%P', sha)).trim() === state.base &&
@@ -94,7 +99,7 @@ export function repository({ target, tree, run, script }, state) {
       const existing = await request(`pulls?state=all&head=${encodeURIComponent(head)}`);
       const pr = await checkedPR(existing[0] ?? await request('pulls', '-f', `head=${state.branch}`,
         '-f', 'base=main', '-F', 'draft=true', '-f', `title=Clean up ${state.issue.key}`,
-        '-f', `body=Remove one commented-out statement in ${state.issue.file}. Awaiting SonarQube.`));
+        '-f', `body=${description()} in ${state.issue.file}:${state.issue.line}. Awaiting SonarQube.`));
       requireSafe(pr.state === 'open' && pr.draft, 'Expected draft PR');
       return { number: pr.number, url: pr.html_url };
     },

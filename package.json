@@ -1,7 +1,7 @@
 {
   "name": "nightshift",
   "version": "1.0.0",
-  "description": "One checkpointed SonarQube cleanup per night",
+  "description": "Sequential, checkpointed SonarQube cleanups",
   "private": true,
   "scripts": {
     "start": "node --env-file=.env nightshift.js",
@@ -14,6 +14,7 @@
   "dependencies": {
     "@future-agi/omega-core": "^1.4.2",
     "@future-agi/omega-memory": "^1.4.2",
-    "@future-agi/omega-sdk": "^1.4.2"
+    "@future-agi/omega-sdk": "^1.4.2",
+    "typescript": "^5.9.3"
   }
 }

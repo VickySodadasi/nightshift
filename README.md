@@ -1,6 +1,6 @@
 # Nightshift
 
-Run one SonarQube Cloud cleanup against a trusted GitHub repository. A successful run leaves **one unmerged PR ready for human review**. Nothing schedules itself. `npm start` is live: it can push a new branch, open a draft and change that PR's review state. `npm test` is local only.
+Run a batch of SonarQube Cloud cleanups against a trusted GitHub repository, one issue at a time. Each verified fix leaves **its own unmerged PR ready for human review**. Nothing schedules itself. `npm start` is live: it can push a new branch, open a draft and change that PR's review state. `npm test` is local only.
 
 ## Setup
 
@@ -19,15 +19,17 @@ npm start
 
 ## What runs
 
-- The Omega SDK runs two agents with local providers registered in Omega Core. The scout uses deterministic rules, not a paid model call. It reads up to 100 open `javascript:S125` or `typescript:S125` issues on `main` via `api/issues/search`, and selects at most one non-critical code smell. It skips unsupported paths and checks the chosen line against the fetched commit. Only a standalone `//` commented-out declaration, return or call ending in a semicolon is eligible. An unsupported selection ends the run; it doesn't try another issue.
-- The fixer runs `tirion --prompt` on `nightshift/<date>-<uuid>` in `runs/<date>/tree`. Only deletion of that exact line is accepted. Nightshift checks the resulting commit and runs the target tests before pushing that SHA. Test failure or missing tests mean no push.
+- The Omega SDK runs two agents with local providers registered in Omega Core. The scout uses deterministic rules, not a paid model call. It reads the first 100 open JS/TS S125 and S7773 findings on `main` via `api/issues/search`, deduplicates by issue key and saves the queue. It allows only non-critical code smells matching these edits:
+  - **S125:** remove a standalone `//` commented-out declaration, return or call ending in a semicolon.
+  - **S7773:** only “Prefer Number.parseInt over parseInt”. The TypeScript parser checks for a bare call at the reported line and column (one unambiguous call if no column is supplied). It skips local bindings of `parseInt` or `Number`. Only insertion of `Number.` is accepted; arguments and radix must be unchanged. **No `isNaN`, `Math.trunc`, or other numeric rewrites.**
+- For each issue the fixer starts from fetched `main`, on a fresh `nightshift/<date>-<uuid>` branch in `runs/<date>/tree`, `tree-2`, etc. It runs `tirion --prompt` and compares the entire result to the expected one-edit file. Nightshift checks the resulting commit and runs the target tests before pushing that SHA. Test failure or missing tests mean no push.
 - GitHub gets a draft PR. Nightshift polls every 30 seconds for up to 20 minutes per invocation. It requires a completed SonarCloud check on the tested SHA for that PR **and** queries `api/qualitygates/project_status` with the project key and PR number. Only check success plus `OK` allows review. `ERROR` closes the PR. Missing, stale or inconclusive evidence leaves it unverified for retry. There is no merge operation. A passing gate doesn't prove the original issue disappeared on `main`.
 
 ## Recovery and reports
 
-Read `runs/YYYY-MM-DD/morning.md` for the decision, issue, commit, tests, gate and PR. `events.jsonl` records UTC timestamps and step events. `state.json` is replaced atomically after steps. The SDK's in-process memory is not the recovery mechanism. A local SQLite transaction prevents concurrent runs (Node may print an experimental SQLite warning).
+Read `runs/YYYY-MM-DD/morning.md` for each issue's decision, commit, tests, gate and PR. A skip, failed test, closed PR or review-ready PR advances the queue. A blocked step or unverified analysis pauses the batch; restart to retry that issue before moving on. `events.jsonl` records UTC timestamps and step events. `state.json` is replaced atomically after steps. The SDK's in-process memory is not the recovery mechanism. A local SQLite transaction prevents concurrent runs (Node may print an experimental SQLite warning).
 
-Run `npm start` again after interruption. An unfinished run takes precedence over a new date. Completed steps are skipped; a step interrupted mid-flight may run again. The runner checks existing edits, commits, remote refs and PRs before repeating those effects. Recognized model limits back off from one minute to one hour between attempts, saving the next retry time. A blocked step needs inspection before retrying. Don't edit the worktree or change target settings mid-run. A completed date returns its saved result, even if skipped or rejected.
+Run `npm start` again after interruption. An unfinished run takes precedence over a new date. Each transition to the next issue saves the previous outcome and the remaining queue together. Restarting doesn't rescan or repeat completed issues. Completed steps are skipped; a step interrupted mid-flight may run again. The runner checks existing edits, commits, remote refs and PRs before repeating those effects. Recognized model limits back off from one minute to one hour between attempts, saving the next retry time. A blocked step needs inspection before retrying. Don't edit the worktree or change target settings mid-run. A completed date returns its saved result, even if skipped or rejected.
 
 Worktrees, installed dependencies and branches are retained for inspection; budget disk space accordingly. After review, remove completed worktrees with `git -C <target> worktree remove <absolute-tree-path>` before archiving old runs. Don't delete active state. Review existing open PRs before running on another date; issues stay open on `main` until humans merge fixes.
 
